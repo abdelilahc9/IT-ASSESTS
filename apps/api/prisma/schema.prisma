@@ -1,0 +1,420 @@
+// IT Asset Document Manager - Schema Prisma
+// Jira reste la source de vérité pour les équipements. Cette base ne stocke
+// QUE des références (snapshots) nécessaires à l'historique documentaire.
+// Aucune table ne duplique l'inventaire Jira dans son ensemble.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  IT_MANAGER
+  IT_AGENT
+  VIEWER
+}
+
+enum AuthProvider {
+  LOCAL
+  ENTRA_ID
+}
+
+enum DocumentType {
+  AFFECTATION
+  DECHARGE
+  REMPLACEMENT
+}
+
+enum DocumentStatus {
+  DRAFT
+  GENERATED
+  PRINTED
+  WAITING_SIGNATURE
+  SIGNED
+  ARCHIVED
+  CANCELLED
+}
+
+enum ReturnCondition {
+  BON_ETAT
+  EN_PANNE
+  ENDOMMAGE
+  PERDU
+  // Valeur historique conservée uniquement pour la compatibilité des
+  // documents créés avant l'introduction de EN_PANNE / PERDU. Ne plus
+  // proposer "MANQUANT" dans les nouveaux formulaires (utiliser PERDU).
+  MANQUANT
+  AUTRE
+}
+
+enum ReplacementReason {
+  PANNE
+  CASSE
+  PERTE
+  VOL
+  OBSOLESCENCE
+  UPGRADE
+  AUTRE
+}
+
+enum AuditAction {
+  LOGIN
+  LOGIN_FAILED
+  LOGOUT
+  CREATE_DOCUMENT
+  GENERATE_PDF
+  PRINT_DOCUMENT
+  UPLOAD_SIGNED_DOCUMENT
+  DOWNLOAD_DOCUMENT
+  VIEW_DOCUMENT
+  CHANGE_STATUS
+  CANCEL_DOCUMENT
+  JIRA_SYNC_ERROR
+  JIRA_SEARCH
+  CONFIGURATION_CHANGE
+  ACCESS_DENIED
+  MOBILE_UPLOAD_LINK_CREATED
+  MOBILE_UPLOAD_RECEIVED
+  DOCUMENT_MARKED_SIGNED
+  DOCUMENT_REOPENED
+  // Administration des comptes et correction d'un document non finalisé.
+  // CONFIGURATION_CHANGE reste réservé aux paramètres applicatifs.
+  CREATE_USER
+  UPDATE_USER
+  DELETE_USER
+  DEACTIVATE_USER
+  RESET_PASSWORD
+  UPDATE_DOCUMENT
+}
+
+enum DocumentFileType {
+  GENERATED_PDF
+  SIGNED_DOCUMENT
+  OTHER
+}
+
+enum DocumentFileSource {
+  SYSTEM
+  PC_UPLOAD
+  MOBILE_UPLOAD
+}
+
+// ---------------------------------------------------------------------------
+// USER & AUTH
+// ---------------------------------------------------------------------------
+
+model User {
+  id             String       @id @default(uuid())
+  email          String       @unique
+  displayName    String
+  passwordHash   String? // uniquement utilisé en mode LOCAL (dev)
+  authProvider   AuthProvider @default(LOCAL)
+  entraObjectId  String?      @unique
+  role           UserRole     @default(IT_AGENT)
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  documentsCreated       Document[]              @relation("DocumentCreatedBy")
+  signedFilesUploaded    SignedFile[]             @relation("SignedFileUploadedBy")
+  statusChanges          DocumentStatusHistory[]  @relation("StatusChangedBy")
+  auditLogs              AuditLog[]               @relation("AuditLogUser")
+  settingsUpdated        ApplicationSetting[]     @relation("SettingUpdatedBy")
+  documentFilesUploaded  DocumentFile[]           @relation("DocumentFileUploadedBy")
+  mobileUploadTokensCreated MobileUploadToken[]   @relation("MobileUploadTokenCreatedBy")
+
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// EMPLOYEE REFERENCE (cache léger, PAS un inventaire dupliqué)
+// ---------------------------------------------------------------------------
+
+model EmployeeReference {
+  id                     String    @id @default(uuid())
+  jiraAccountId          String    @unique
+  fullNameSnapshot       String
+  emailSnapshot          String
+  employeeNumberSnapshot String?
+  departmentSnapshot     String?
+  jobTitleSnapshot       String?
+  lastSyncedAt           DateTime  @default(now())
+  createdAt              DateTime  @default(now())
+
+  @@map("employee_references")
+  @@index([emailSnapshot])
+  @@index([fullNameSnapshot])
+}
+
+// ---------------------------------------------------------------------------
+// DOCUMENT (Affectation / Décharge / Remplacement)
+// ---------------------------------------------------------------------------
+
+model Document {
+  id       String         @id @default(uuid())
+  reference String        @unique // ex: AFF-2026-000001
+  type     DocumentType
+  status   DocumentStatus @default(DRAFT)
+
+  // Clé fournie par le frontend à chaque ouverture du wizard, permettant de
+  // détecter un double-clic / une double soumission réseau sans créer deux
+  // documents distincts pour la même opération.
+  idempotencyKey String? @unique
+
+  // Snapshot employé. En V1 (saisie manuelle), employeeExternalId est
+  // généralement absent (pas de source Jira). Il redeviendra pertinent
+  // lorsque l'intégration Jira (lecture seule) sera activée : jamais de FK
+  // stricte vers EmployeeReference, pour conserver l'info même si
+  // l'employé disparaît de Jira plus tard.
+  employeeExternalId      String?
+  employeeNameSnapshot    String
+  employeeEmailSnapshot   String?
+  employeeNumberSnapshot  String?
+  employeeDepartmentSnapshot String?
+  employeeJobTitleSnapshot   String?
+  employeeSiteSnapshot       String?
+
+  createdById          String
+  createdBy            User     @relation("DocumentCreatedBy", fields: [createdById], references: [id])
+  technicianNameSnapshot String
+
+  operationDate DateTime
+  comments      String?
+
+  // Décharge de type "Offboarding" : reste un document DECHARGE (pas un
+  // DocumentType séparé), ce booléen ne fait que qualifier l'affichage et
+  // le libellé du document.
+  isOffboarding Boolean @default(false)
+
+  // Uniquement pertinent pour REMPLACEMENT
+  replacementReason ReplacementReason?
+
+  // QR code : token opaque, distinct de la référence humaine
+  qrToken String @unique @default(uuid())
+
+  originalPdfPath String?
+
+  signedAt    DateTime?
+  archivedAt  DateTime?
+  cancelledAt DateTime?
+  cancelReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items          DocumentItem[]
+  signedFiles    SignedFile[]
+  files          DocumentFile[]
+  statusHistory  DocumentStatusHistory[]
+  mobileUploadTokens MobileUploadToken[]
+
+  @@map("documents")
+  @@index([type])
+  @@index([status])
+  @@index([employeeExternalId])
+  @@index([employeeEmailSnapshot])
+  @@index([employeeNumberSnapshot])
+  @@index([operationDate])
+}
+
+// ---------------------------------------------------------------------------
+// DOCUMENT ITEM (un équipement dans un document)
+// ---------------------------------------------------------------------------
+
+model DocumentItem {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+
+  // En V1 (saisie manuelle), jiraAssetId est absent : le matériel n'existe
+  // pas forcément dans Jira. Redevient pertinent avec l'intégration Jira
+  // future (lecture seule).
+  jiraAssetId        String?
+  assetTypeSnapshot  String // ex: Laptop, Casque, Écran, Souris...
+  assetNameSnapshot  String
+  brandSnapshot        String?
+  modelSnapshot         String
+  assetTagSnapshot      String?
+  serialNumberSnapshot  String
+  comment               String?
+
+  // Uniquement pour REMPLACEMENT
+  previousJiraAssetId          String?
+  previousBrandSnapshot        String?
+  previousModelSnapshot        String?
+  previousAssetTagSnapshot     String?
+  previousSerialNumberSnapshot String?
+
+  // Uniquement pour DECHARGE
+  returnCondition ReturnCondition?
+
+  createdAt DateTime @default(now())
+
+  @@map("document_items")
+  @@index([documentId])
+  @@index([jiraAssetId])
+  @@index([serialNumberSnapshot])
+  @@index([assetTagSnapshot])
+}
+
+// ---------------------------------------------------------------------------
+// SIGNED FILE (append-only, jamais d'écrasement)
+// ---------------------------------------------------------------------------
+
+model SignedFile {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+
+  storagePath      String
+  originalFileName String
+  mimeType         String
+  sizeBytes        Int
+  checksumSha256   String
+
+  uploadedById String
+  uploadedBy   User   @relation("SignedFileUploadedBy", fields: [uploadedById], references: [id])
+  uploadedAt   DateTime @default(now())
+
+  @@map("signed_files")
+  @@index([documentId])
+}
+
+// ---------------------------------------------------------------------------
+// DOCUMENT STATUS HISTORY
+// ---------------------------------------------------------------------------
+
+model DocumentStatusHistory {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+
+  fromStatus DocumentStatus?
+  toStatus   DocumentStatus
+
+  changedById String
+  changedBy   User   @relation("StatusChangedBy", fields: [changedById], references: [id])
+  changedAt   DateTime @default(now())
+  note        String?
+
+  @@map("document_status_history")
+  @@index([documentId])
+}
+
+// ---------------------------------------------------------------------------
+// DOCUMENT SEQUENCE (numérotation atomique par type + année)
+// ---------------------------------------------------------------------------
+
+model DocumentSequence {
+  type      DocumentType
+  year      Int
+  lastValue Int          @default(0)
+
+  @@id([type, year])
+  @@map("document_sequences")
+}
+
+// ---------------------------------------------------------------------------
+// AUDIT LOG (append-only, aucune modification autorisée par l'application)
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String      @id @default(uuid())
+  userId     String?
+  user       User?       @relation("AuditLogUser", fields: [userId], references: [id])
+  action     AuditAction
+  entityType String?
+  entityId   String?
+  timestamp  DateTime    @default(now())
+  ipAddress  String?
+  userAgent  String?
+  metadata   Json?
+
+  @@map("audit_logs")
+  @@index([userId])
+  @@index([action])
+  @@index([entityType, entityId])
+  @@index([timestamp])
+}
+
+// ---------------------------------------------------------------------------
+// APPLICATION SETTING (config non sensible ; les secrets restent en env vars)
+// ---------------------------------------------------------------------------
+
+model ApplicationSetting {
+  key           String   @id
+  value         Json
+  updatedById   String?
+  updatedBy     User?    @relation("SettingUpdatedBy", fields: [updatedById], references: [id])
+  updatedAt     DateTime @updatedAt
+
+  @@map("application_settings")
+}
+
+// ---------------------------------------------------------------------------
+// DOCUMENT FILE (généralisation progressive des fichiers d'un document)
+//
+// SignedFile reste en place pour ne pas casser l'upload PC existant.
+// DocumentFile est la nouvelle table générique utilisée pour les nouveaux
+// développements (PDF généré, document signé, autres pièces). Migration
+// définitive de SignedFile vers DocumentFile différée à une validation
+// ultérieure (cf. décision produit).
+// ---------------------------------------------------------------------------
+
+model DocumentFile {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+
+  type   DocumentFileType
+  source DocumentFileSource @default(SYSTEM)
+
+  storagePath      String
+  originalFileName String?
+  mimeType         String
+  sizeBytes        Int
+  checksumSha256   String?
+
+  uploadedById String?
+  uploadedBy   User?    @relation("DocumentFileUploadedBy", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@map("document_files")
+  @@index([documentId])
+  @@index([type])
+}
+
+// ---------------------------------------------------------------------------
+// MOBILE UPLOAD TOKEN (usage unique, temporaire, distinct du qrToken de
+// consultation du document)
+// ---------------------------------------------------------------------------
+
+model MobileUploadToken {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+
+  // Seul le hash du token est stocké. Le token en clair n'est jamais
+  // persisté : il n'existe que dans l'URL/QR code communiqué au technicien.
+  tokenHash String   @unique
+
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  createdById String
+  createdBy   User     @relation("MobileUploadTokenCreatedBy", fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+
+  @@map("mobile_upload_tokens")
+  @@index([documentId])
+  @@index([expiresAt])
+}
