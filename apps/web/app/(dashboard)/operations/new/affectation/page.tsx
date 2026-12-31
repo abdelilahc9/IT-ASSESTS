@@ -54,6 +54,7 @@ export default function AffectationWizardPage() {
           operationDate,
           comments: comments || undefined,
           items: validLines.map((line) => ({
+            jiraAssetId: line.jiraAssetId,
             materialType: line.materialType,
             brand: line.brand || undefined,
             model: line.model || undefined,

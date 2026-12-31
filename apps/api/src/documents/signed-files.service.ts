@@ -13,6 +13,7 @@ import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/audit-action.enum';
 import { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface';
 import { detectMimeTypeFromContent, fileExtensionForMimeType } from '../common/file-type.util';
+import { SignedDocumentMetadataDto } from './dto/signed-document-metadata.dto';
 
 const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 Mo
 
@@ -32,11 +33,19 @@ export class SignedFilesService {
   async upload(
     documentId: string,
     file: { buffer: Buffer; originalname: string; mimetype: string; size: number },
+    metadata: SignedDocumentMetadataDto,
     user: AuthenticatedUser,
   ) {
     const document = await this.prisma.document.findUnique({ where: { id: documentId } });
     if (!document) {
       throw new NotFoundException('Document introuvable.');
+    }
+    if (
+      metadata.signerName?.trim().length < 2 ||
+      !metadata.signatureDate ||
+      Number.isNaN(Date.parse(metadata.signatureDate))
+    ) {
+      throw new BadRequestException('Le nom et la date déclarés du signataire sont obligatoires.');
     }
 
     if (
@@ -46,6 +55,14 @@ export class SignedFilesService {
       throw new ConflictException(
         "Impossible d'ajouter un document signé sur un document annulé ou déjà archivé.",
       );
+    }
+    if (
+      document.status !== DocumentStatus.GENERATED &&
+      document.status !== DocumentStatus.PRINTED &&
+      document.status !== DocumentStatus.WAITING_SIGNATURE &&
+      document.status !== DocumentStatus.SIGNED
+    ) {
+      throw new ConflictException('Le scan ne peut être ajouté que sur un document généré.');
     }
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
@@ -74,6 +91,15 @@ export class SignedFilesService {
     const stored = await this.storageProvider.save({ relativePath, content: file.buffer });
 
     const signedFile = await this.prisma.$transaction(async (tx) => {
+      const signedAt = document.signedAt ?? new Date();
+      const changed = await tx.document.updateMany({
+        where: { id: document.id, status: document.status },
+        data: { status: DocumentStatus.SIGNED, signedAt },
+      });
+      if (changed.count !== 1) {
+        throw new ConflictException('Le statut du document a changé. Actualisez puis réessayez.');
+      }
+
       const created = await tx.signedFile.create({
         data: {
           documentId: document.id,
@@ -83,14 +109,13 @@ export class SignedFilesService {
           sizeBytes: file.size,
           checksumSha256: checksum,
           uploadedById: user.userId,
+          signerName: metadata.signerName.trim(),
+          signerRole: metadata.signerRole?.trim() || null,
+          signatureDate: new Date(metadata.signatureDate),
         },
       });
 
       if (document.status !== DocumentStatus.SIGNED) {
-        await tx.document.update({
-          where: { id: document.id },
-          data: { status: DocumentStatus.SIGNED, signedAt: new Date() },
-        });
         await tx.documentStatusHistory.create({
           data: {
             documentId: document.id,

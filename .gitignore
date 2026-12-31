@@ -8,8 +8,9 @@ coverage/
 .env
 .env.local
 .env.*.local
-storage/
+/storage/
 !storage/.gitkeep
+apps/api/storage/
 .DS_Store
 Thumbs.db
 *.tsbuildinfo

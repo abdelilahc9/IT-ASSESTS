@@ -7,6 +7,7 @@ export interface DechargeTemplateItem {
   assetTag?: string;
   serialNumber: string;
   returnCondition: string;
+  returnDisposition?: string;
   comment?: string;
 }
 
@@ -33,7 +34,8 @@ export function renderDechargeHtml(params: {
         <td>${escapeHtml(item.assetType)}</td>
         <td>${escapeHtml(item.model || '-')}</td>
         <td>${escapeHtml(item.serialNumber)}</td>
-        <td>${escapeHtml(item.returnCondition)}</td>
+        <td>${escapeHtml(item.returnDisposition === 'NOT_RETURNED' ? 'Non restitué' : item.returnCondition)}</td>
+        <td>${escapeHtml(item.comment ?? '-')}</td>
       </tr>`,
     )
     .join('');
@@ -46,6 +48,7 @@ export function renderDechargeHtml(params: {
           <th>Modèle</th>
           <th style="width:26%">N° de série</th>
           <th style="width:18%">État</th>
+          <th>Observation</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
@@ -64,10 +67,13 @@ export function renderDechargeHtml(params: {
     params.employeeName,
   );
 
-  const attestationHtml =
-    `Je soussigné(e) <strong>${escapeHtml(params.employeeName)}</strong>, atteste avoir restitué ` +
-    `les éléments suivants à <strong>${escapeHtml(params.technicianName)}</strong>, pour le compte ` +
-    `de la société «&nbsp;${escapeHtml(params.companyIdentity.legalName)}&nbsp;».`;
+  const attestationHtml = params.isOffboarding
+    ? `Je soussigné(e) <strong>${escapeHtml(params.employeeName)}</strong>, déclare les éléments ` +
+      `suivants dans le cadre de mon départ, pour le compte de la société ` +
+      `«&nbsp;${escapeHtml(params.companyIdentity.legalName)}&nbsp;».`
+    : `Je soussigné(e) <strong>${escapeHtml(params.employeeName)}</strong>, atteste avoir restitué ` +
+      `les éléments suivants à <strong>${escapeHtml(params.technicianName)}</strong>, pour le compte ` +
+      `de la société «&nbsp;${escapeHtml(params.companyIdentity.legalName)}&nbsp;».`;
 
   return renderDocumentLayout({
     title: params.isOffboarding ? 'Fiche Décharge — Offboarding' : 'Fiche Décharge',

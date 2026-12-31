@@ -21,6 +21,7 @@ const NAV_ITEMS = [
   { href: '/dashboard', label: 'Dashboard' },
   { href: '/operations/new', label: 'Nouvelle opération' },
   { href: '/documents', label: 'Documents' },
+  { href: '/work-queue', label: 'À traiter' },
   { href: '/employees', label: 'Employés' },
   { href: '/history', label: 'Historique' },
   { href: '/admin', label: 'Administration', adminOnly: true },

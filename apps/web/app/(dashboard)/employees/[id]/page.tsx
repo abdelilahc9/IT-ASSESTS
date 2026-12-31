@@ -5,8 +5,8 @@ import Link from 'next/link';
 import { apiFetch } from '@/lib/api-client';
 import { StatusBadge, TypeBadge } from '@/components/ui/Badge';
 
-interface JiraEmployee {
-  jiraAccountId: string;
+interface DirectoryEmployee {
+  externalId: string;
   fullName: string;
   email: string;
   employeeNumber?: string;
@@ -31,14 +31,14 @@ interface DocumentSummary {
 }
 
 export default function EmployeeDetailPage({ params }: { params: { id: string } }) {
-  const [employee, setEmployee] = useState<JiraEmployee | null>(null);
+  const [employee, setEmployee] = useState<DirectoryEmployee | null>(null);
   const [assets, setAssets] = useState<JiraAsset[]>([]);
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([
-      apiFetch<JiraEmployee>(`/employees/${params.id}`),
+      apiFetch<DirectoryEmployee>(`/employees/${params.id}`),
       apiFetch<JiraAsset[]>(`/employees/${params.id}/assets`),
       apiFetch<DocumentSummary[]>(`/employees/${params.id}/documents`),
     ])

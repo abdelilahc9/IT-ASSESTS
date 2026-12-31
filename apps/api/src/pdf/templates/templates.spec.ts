@@ -98,6 +98,27 @@ describe('templates PDF', () => {
       expect(html).toContain('Fait à Agadir en deux exemplaires.');
     });
 
+    it('distingue un équipement non restitué dans un offboarding', () => {
+      const html = renderDechargeHtml({
+        ...baseParams,
+        isOffboarding: true,
+        items: [
+          {
+            assetType: 'Ordinateur portable',
+            model: 'Latitude 5540',
+            serialNumber: 'SN123',
+            returnCondition: '-',
+            returnDisposition: 'NOT_RETURNED',
+            comment: 'Équipement perdu',
+          },
+        ],
+      });
+
+      expect(html).toContain('Non restitué');
+      expect(html).toContain('Équipement perdu');
+      expect(html).toContain('dans le cadre de mon départ');
+    });
+
     it('remplace la raison sociale dans le remplacement', () => {
       const html = renderRemplacementHtml({
         ...baseParams,

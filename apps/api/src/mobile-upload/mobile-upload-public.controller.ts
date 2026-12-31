@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   Param,
@@ -39,6 +40,9 @@ export class MobileUploadPublicController {
   @UseInterceptors(FilesInterceptor('files', MAX_FILES))
   async submit(
     @Param('token') token: string,
+    @Body('signerName') signerName: string,
+    @Body('signerRole') signerRole: string | undefined,
+    @Body('signatureDate') signatureDate: string,
     @UploadedFiles() files: Express.Multer.File[],
     @Req() _req: Request,
   ) {
@@ -52,6 +56,7 @@ export class MobileUploadPublicController {
         originalname: file.originalname,
         size: file.size,
       })),
+      { signerName, signerRole, signatureDate },
     );
   }
 }

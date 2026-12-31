@@ -1,11 +1,8 @@
 import { IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
 
 /**
- * Informations utilisateur saisies manuellement dans le wizard (V1).
- * Ces valeurs sont figées en snapshot sur le Document au moment de la
- * création : elles ne sont jamais recalculées ni resynchronisées depuis une
- * source externe après coup (même si Jira est branché plus tard, un
- * document déjà créé garde ses propres snapshots).
+ * Informations utilisateur sélectionnées dans l'annuaire ou saisies en
+ * secours. Les valeurs et l'identifiant externe sont figés sur le document.
  */
 export class EmployeeSnapshotDto {
   @IsString()
@@ -15,6 +12,10 @@ export class EmployeeSnapshotDto {
   @IsString()
   @MinLength(1, { message: 'Le prénom est obligatoire.' })
   firstName: string;
+
+  @IsOptional()
+  @IsString()
+  externalId?: string;
 
   @IsOptional()
   @IsString()

@@ -17,6 +17,11 @@ enum JiraMode {
   Live = 'live',
 }
 
+enum EmployeeDirectoryMode {
+  Mock = 'mock',
+  Entra = 'entra',
+}
+
 enum StorageProviderType {
   Local = 'local',
   SharePoint = 'sharepoint',
@@ -65,6 +70,22 @@ class EnvironmentVariables {
 
   @IsEnum(JiraMode)
   JIRA_MODE: JiraMode;
+
+  @IsEnum(EmployeeDirectoryMode)
+  @IsOptional()
+  EMPLOYEE_DIRECTORY_MODE: EmployeeDirectoryMode = EmployeeDirectoryMode.Mock;
+
+  @IsString()
+  @IsOptional()
+  ENTRA_TENANT_ID?: string;
+
+  @IsString()
+  @IsOptional()
+  ENTRA_CLIENT_ID?: string;
+
+  @IsString()
+  @IsOptional()
+  ENTRA_CLIENT_SECRET?: string;
 
   @IsString()
   @IsOptional()
@@ -120,6 +141,16 @@ export function validateEnvironment(config: Record<string, unknown>) {
       .map((error) => `${error.property}: ${Object.values(error.constraints ?? {}).join(', ')}`)
       .join('\n');
     throw new Error(`Configuration d'environnement invalide :\n${details}`);
+  }
+  if (
+    validatedConfig.EMPLOYEE_DIRECTORY_MODE === EmployeeDirectoryMode.Entra &&
+    (!validatedConfig.ENTRA_TENANT_ID ||
+      !validatedConfig.ENTRA_CLIENT_ID ||
+      !validatedConfig.ENTRA_CLIENT_SECRET)
+  ) {
+    throw new Error(
+      'Configuration d’environnement invalide : EMPLOYEE_DIRECTORY_MODE=entra nécessite ENTRA_TENANT_ID, ENTRA_CLIENT_ID et ENTRA_CLIENT_SECRET.',
+    );
   }
 
   return validatedConfig;

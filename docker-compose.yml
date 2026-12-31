@@ -29,6 +29,8 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/it_asset_doc_manager?schema=public
       PORT: 3001
+      NODE_ENV: production
+      STORAGE_LOCAL_PATH: /workspace/apps/api/storage
     ports:
       - '3001:3001'
     volumes:
@@ -41,10 +43,10 @@ services:
     restart: unless-stopped
     depends_on:
       - api
-    env_file:
-      - .env
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:3001
+      PORT: 3000
+      NODE_ENV: production
     ports:
       - '3000:3000'
 

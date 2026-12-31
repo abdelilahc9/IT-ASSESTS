@@ -46,9 +46,16 @@ export class MobileUploadService {
     };
   }
 
-  async submit(token: string, files: MobileUploadFile[]): Promise<{ reference: string }> {
+  async submit(
+    token: string,
+    files: MobileUploadFile[],
+    metadata: { signerName: string; signerRole?: string; signatureDate: string },
+  ): Promise<{ reference: string }> {
     if (files.length === 0) {
       throw new BadRequestException('Aucun fichier reçu.');
+    }
+    if (!metadata.signerName?.trim() || !metadata.signatureDate || Number.isNaN(Date.parse(metadata.signatureDate))) {
+      throw new BadRequestException('Le nom du signataire et la date de signature sont obligatoires.');
     }
 
     const maxSizeMb = this.configService.get<number>('MOBILE_UPLOAD_MAX_FILE_SIZE_MB', 20);
@@ -70,6 +77,14 @@ export class MobileUploadService {
     // TOCTOU entre l'affichage et l'envoi effectif).
     const { tokenId, documentId } = await this.tokenService.validateToken(token);
     const document = await this.prisma.document.findUniqueOrThrow({ where: { id: documentId } });
+    if (
+      document.status !== DocumentStatus.GENERATED &&
+      document.status !== DocumentStatus.PRINTED &&
+      document.status !== DocumentStatus.WAITING_SIGNATURE &&
+      document.status !== DocumentStatus.SIGNED
+    ) {
+      throw new BadRequestException('Le scan ne peut être ajouté que sur un document généré.');
+    }
 
     const detectedTypes = files.map((file) => ({
       file,
@@ -123,6 +138,14 @@ export class MobileUploadService {
     const stored = await this.storageProvider.save({ relativePath, content: pdfBuffer });
 
     await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.document.updateMany({
+        where: { id: document.id, status: document.status },
+        data: { status: DocumentStatus.SIGNED, signedAt: document.signedAt ?? new Date() },
+      });
+      if (changed.count !== 1) {
+        throw new BadRequestException('Le statut du document a changé. Actualisez puis réessayez.');
+      }
+
       const documentFile = await tx.documentFile.create({
         data: {
           documentId: document.id,
@@ -133,14 +156,13 @@ export class MobileUploadService {
           mimeType: 'application/pdf',
           sizeBytes: pdfBuffer.length,
           checksumSha256: checksum,
+          signerName: metadata.signerName.trim(),
+          signerRole: metadata.signerRole?.trim() || null,
+          signatureDate: new Date(metadata.signatureDate),
         },
       });
 
       if (document.status !== DocumentStatus.SIGNED) {
-        await tx.document.update({
-          where: { id: document.id },
-          data: { status: DocumentStatus.SIGNED, signedAt: new Date() },
-        });
         await tx.documentStatusHistory.create({
           data: {
             documentId: document.id,

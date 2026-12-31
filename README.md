@@ -10,21 +10,36 @@ s'appuyant sur **PostgreSQL 16** via **Prisma 5**.
 ## Fonctionnalités
 
 - Création des documents d'affectation, de décharge et de remplacement.
-- Saisie manuelle des employés, techniciens et équipements.
+- Recherche des employés depuis Entra ID (mode live configurable) et recherche
+  des équipements dans Jira Assets ; mode mock pour le développement.
+- Saisie manuelle de secours ; les documents conservent les identifiants de
+  référence et les snapshots utilisés lors de leur création.
 - Conservation des informations sous forme de snapshots au moment de la création.
 - Génération PDF avec Puppeteer/Chromium, QR code et identité de l'entreprise.
 - Suivi des statuts `DRAFT`, `GENERATED`, `PRINTED`, `WAITING_SIGNATURE`,
-  `SIGNED`, `ARCHIVED` et `CANCELLED`.
+  `SIGNED`, `ARCHIVED` et `CANCELLED`, avec transitions contrôlées et atomiques.
+- Reprise explicite d'une génération PDF échouée, y compris à la resoumission
+  avec la même clé d'idempotence.
+- Checklist d'offboarding avec résultats partiels, motifs d'exception et
+  approbation IT Manager avant archivage.
+- File « À traiter », échéances de signature, relances manuelles traçables et
+  page d'historique opérationnel.
 - Upload de documents signés depuis un ordinateur.
 - Upload mobile temporaire depuis un QR code à usage unique.
+- Conservation du nom/qualité/date déclarés du signataire ; ces champs ne sont
+  pas une signature électronique ni une vérification d'identité.
 - Vérification publique d'un document via son jeton QR.
 - Tableau de bord, recherche, filtres et historique.
 - Administration locale des utilisateurs et des rôles.
 - Journal d'audit append-only.
-- Provider Jira interchangeable : mode `mock` disponible, mode `live`
-  volontairement non implémenté.
+- Provider Jira Assets mock/live : mode `live` reste un stub tant que les
+  paramètres et permissions Atlassian n'ont pas été validés.
 
 ## Architecture
+
+The complete system context, end-to-end business workflow and document
+lifecycle diagrams are available as PlantUML source in
+[docs/PROJECT_WORKFLOW.puml](./docs/PROJECT_WORKFLOW.puml).
 
 ```text
 Navigateur
@@ -95,7 +110,8 @@ NestJS 10 :3001
 │   ├── Dockerfile.api
 │   └── Dockerfile.web
 ├── docs/
-│   └── jira-investigation.md
+│   ├── jira-investigation.md
+│   └── SOURCES_DE_REFERENCE.md
 ├── docker-compose.yml
 ├── package.json
 └── package-lock.json
@@ -104,8 +120,10 @@ NestJS 10 :3001
 ## Modèle de données
 
 Prisma conserve les références nécessaires aux documents et des snapshots
-historiques. Jira doit rester la source de vérité des équipements ; l'ensemble
-de l'inventaire Jira ne doit pas être dupliqué dans PostgreSQL.
+historiques. Entra ID est la source de référence des collaborateurs et Jira
+Assets celle des équipements ; l'ensemble de l'inventaire externe ne doit pas
+être dupliqué dans PostgreSQL. Le connecteur Jira live n'est pas encore
+implémenté.
 
 Tables principales :
 
@@ -122,6 +140,7 @@ Tables principales :
 | `application_settings` | Paramètres applicatifs non sensibles |
 | `document_files` | Généralisations des fichiers PDF, signés et autres |
 | `mobile_upload_tokens` | Tokens temporaires d'upload mobile |
+| `document_reminders` | Relances de signature enregistrées manuellement |
 
 ## Prérequis
 
@@ -147,8 +166,9 @@ Variables obligatoires reconnues par la validation au démarrage :
 | `DATABASE_URL` | URL PostgreSQL Prisma |
 | `AUTH_MODE` | `local` ou `entra` |
 | `JWT_SECRET` | Secret de signature des JWT |
-| `JIRA_MODE` | `mock` ou `live` |
-| `STORAGE_PROVIDER` | `local`, `sharepoint` ou `s3` |
+| `JIRA_MODE` | `mock` ou `live` (live actuellement non implémenté) |
+| `EMPLOYEE_DIRECTORY_MODE` | `mock` ou `entra` |
+| `STORAGE_PROVIDER` | Utiliser `local` ; les providers SharePoint/S3 ne sont pas implémentés |
 | `EMAIL_MODE` | `disabled`, `mock` ou `live` |
 
 Variables optionnelles :
@@ -163,9 +183,11 @@ Variables optionnelles :
 | `MOBILE_UPLOAD_TOKEN_TTL_MINUTES` | `20` |
 | `MOBILE_UPLOAD_MAX_FILE_SIZE_MB` | `20` |
 
-Variables réservées aux intégrations futures :
+Variables d'intégration :
 
-- Entra : `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`.
+- Entra ID : `EMPLOYEE_DIRECTORY_MODE=entra`,
+  `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET` et la permission
+  applicative Microsoft Graph `User.Read.All` approuvée par l'administrateur.
 - Jira : `JIRA_BASE_URL`, `JIRA_CLOUD_ID`, `JIRA_ASSETS_WORKSPACE_ID`,
   `JIRA_ASSETS_SCHEMA_ID`, `JIRA_ASSETS_OBJECT_TYPE_ID`,
   `JIRA_OAUTH_CLIENT_ID`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_API_TOKEN`,
@@ -173,6 +195,12 @@ Variables réservées aux intégrations futures :
 - Email : `EMAIL_FROM`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
   `SMTP_PASSWORD`.
 - Frontend : `NEXT_PUBLIC_API_URL`.
+
+Le mode `entra` échoue au démarrage si l'un des trois identifiants Entra est
+absent. Les relances n'envoient pas d'email : elles enregistrent une action
+effectuée hors application. Voir [les sources de référence](docs/SOURCES_DE_REFERENCE.md)
+et [l'investigation Jira](docs/jira-investigation.md) pour les prérequis et
+limites.
 
 Exemple minimal de développement :
 
@@ -214,6 +242,16 @@ Services démarrés :
 | PostgreSQL | localhost:5433 |
 
 Docker utilise les volumes persistants `postgres_data` et `api_storage`.
+
+Compose adapte les paramètres locaux pour le réseau Docker :
+
+- l'API utilise `postgres:5432` pour joindre PostgreSQL depuis le réseau
+  Compose ; les outils lancés sur l'hôte utilisent `localhost:5433` ;
+- l'API utilise le port `3001` et le chemin de stockage monté sur `api_storage` ;
+- le frontend utilise le port `3000` et reçoit seulement son URL d'API, pas
+  les variables backend ni les secrets de `.env` ;
+- les conteneurs tournent avec `NODE_ENV=production`, tandis que le `.env`
+  racine conserve les paramètres du développement local.
 
 Après le premier démarrage :
 
@@ -443,11 +481,11 @@ Le mode email n'est pas actif au MVP. Conservez `EMAIL_MODE=disabled`.
 
 ### Stockage
 
-Le backend importe `StorageModule` et `storage-provider.interface`, mais le
-dossier `apps/api/src/storage` n'est pas présent dans l'état actuel du dépôt.
-Cette incohérence doit être corrigée avant un démarrage/build complet de l'API.
-Le module à restaurer ou implémenter doit fournir au minimum `save`, `read` et
-`delete`, avec une stratégie locale selon `STORAGE_PROVIDER`.
+Le provider local implémente `save`, `read` et `delete` sous
+`STORAGE_LOCAL_PATH`. Dans Docker Compose, ce chemin est configuré dans le
+volume persistant `api_storage`. SharePoint et S3 sont des options réservées
+pour une intégration future ; sélectionner ces valeurs fait échouer le
+démarrage explicitement.
 
 ## Sécurité
 
@@ -499,5 +537,5 @@ Le JWT peut être expiré ou absent. Se reconnecter ou supprimer les clés
 
 ### Erreur liée au stockage
 
-Restaurer ou implémenter `apps/api/src/storage/storage.module.ts` et
-`storage-provider.interface.ts` avant de lancer l'application.
+Vérifier que `STORAGE_PROVIDER=local`, que `STORAGE_LOCAL_PATH` est accessible
+en écriture et que le volume `api_storage` est monté dans Docker Compose.

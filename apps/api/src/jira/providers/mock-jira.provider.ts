@@ -49,6 +49,7 @@ export class MockJiraProvider implements IJiraProvider {
       assetName: 'Laptop Dell Latitude 5530',
       brand: 'Dell',
       model: 'Latitude 5530',
+      assetTag: 'IT-1001',
       serialNumber: 'DP566F4',
       status: 'En service',
       assignedToAccountId: 'mock-emp-001',
@@ -59,6 +60,7 @@ export class MockJiraProvider implements IJiraProvider {
       assetName: 'Casque Jabra Evolve2 30 SE',
       brand: 'Jabra',
       model: 'Evolve2 30 SE',
+      assetTag: 'IT-1002',
       serialNumber: '00082119765',
       status: 'En service',
       assignedToAccountId: 'mock-emp-001',
@@ -69,6 +71,7 @@ export class MockJiraProvider implements IJiraProvider {
       assetName: 'Souris Dell MS116',
       brand: 'Dell',
       model: 'MS116',
+      assetTag: 'IT-1003',
       serialNumber: 'CN-ONMJ83-LO300-584-0DUJ',
       status: 'En service',
       assignedToAccountId: 'mock-emp-001',
@@ -79,6 +82,7 @@ export class MockJiraProvider implements IJiraProvider {
       assetName: 'Laptop HP ProBook 450 G9',
       brand: 'HP',
       model: 'ProBook 450 G9',
+      assetTag: 'IT-1004',
       serialNumber: '5CD1234ABC',
       status: 'En stock',
     },
@@ -88,6 +92,7 @@ export class MockJiraProvider implements IJiraProvider {
       assetName: 'Écran Dell P2422H',
       brand: 'Dell',
       model: 'P2422H',
+      assetTag: 'IT-1005',
       serialNumber: 'CN-P2422H-0001',
       status: 'En service',
       assignedToAccountId: 'mock-emp-003',
@@ -130,7 +135,7 @@ export class MockJiraProvider implements IJiraProvider {
       return this.assets;
     }
     return this.assets.filter((asset) =>
-      [asset.assetName, asset.model, asset.serialNumber, asset.brand ?? '']
+      [asset.assetName, asset.model, asset.serialNumber, asset.brand ?? '', asset.assetTag ?? '']
         .join(' ')
         .toLowerCase()
         .includes(normalized),

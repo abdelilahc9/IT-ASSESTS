@@ -35,6 +35,9 @@ export default function MobileUploadPage({ params }: { params: { token: string }
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
+  const [signerName, setSignerName] = useState('');
+  const [signerRole, setSignerRole] = useState('');
+  const [signatureDate, setSignatureDate] = useState(new Date().toISOString().slice(0, 10));
 
   useEffect(() => {
     fetch(`${API_BASE_URL}/mobile-upload/${params.token}`)
@@ -70,6 +73,9 @@ export default function MobileUploadPage({ params }: { params: { token: string }
     try {
       const formData = new FormData();
       pages.forEach((page) => formData.append('files', page.file, page.file.name));
+      formData.append('signerName', signerName.trim());
+      formData.append('signerRole', signerRole.trim());
+      formData.append('signatureDate', signatureDate);
 
       const response = await fetch(`${API_BASE_URL}/mobile-upload/${params.token}`, {
         method: 'POST',
@@ -128,6 +134,40 @@ export default function MobileUploadPage({ params }: { params: { token: string }
       </div>
 
       {sendError && <p className="mb-3 text-sm text-red-600">{sendError}</p>}
+
+      <div className="mb-4 space-y-3">
+        <label className="block text-sm text-slate-700">
+          Nom déclaré du signataire *
+          <input
+            value={signerName}
+            onChange={(e) => setSignerName(e.target.value)}
+            required
+            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2"
+          />
+        </label>
+        <label className="block text-sm text-slate-700">
+          Qualité / rôle du signataire
+          <input
+            value={signerRole}
+            onChange={(e) => setSignerRole(e.target.value)}
+            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2"
+          />
+        </label>
+        <label className="block text-sm text-slate-700">
+          Date déclarée de signature *
+          <input
+            type="date"
+            value={signatureDate}
+            onChange={(e) => setSignatureDate(e.target.value)}
+            required
+            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2"
+          />
+        </label>
+        <p className="text-xs text-slate-500">
+          Ces informations sont déclarées par l’expéditeur et ne constituent pas une vérification
+          électronique de l’identité du signataire.
+        </p>
+      </div>
 
       <div className="mb-4 grid grid-cols-2 gap-2">
         {/* capture="environment" ouvre directement l'appareil photo arrière
@@ -198,7 +238,7 @@ export default function MobileUploadPage({ params }: { params: { token: string }
 
       <button
         onClick={handleSend}
-        disabled={pages.length === 0 || sending}
+        disabled={pages.length === 0 || sending || signerName.trim().length < 2 || !signatureDate}
         className="w-full rounded-md bg-brand-500 px-4 py-3 text-sm font-semibold text-white hover:bg-brand-600 disabled:opacity-50"
       >
         {sending ? 'Envoi...' : 'Envoyer'}

@@ -1,6 +1,5 @@
 import { Type } from 'class-transformer';
 import {
-  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -10,7 +9,7 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
-import { ReturnCondition } from '@prisma/client';
+import { ReturnCondition, ReturnDisposition } from '@prisma/client';
 import { EmployeeSnapshotDto } from './employee-snapshot.dto';
 
 // "MANQUANT" est une valeur historique conservée pour la compatibilité des
@@ -27,6 +26,10 @@ const NEW_FORM_RETURN_CONDITIONS = [
 ] as const;
 
 export class DechargeMaterialItemDto {
+  @IsOptional()
+  @IsString()
+  jiraAssetId?: string;
+
   @IsString()
   @MinLength(1, { message: 'Le type de matériel est obligatoire.' })
   materialType: string;
@@ -47,14 +50,23 @@ export class DechargeMaterialItemDto {
   @MinLength(1, { message: 'Le numéro de série est obligatoire.' })
   serialNumber: string;
 
+  @IsOptional()
   @IsEnum(NEW_FORM_RETURN_CONDITIONS, {
     message: 'État de restitution invalide (Bon état / En panne / Endommagé / Perdu / Autre).',
   })
-  returnCondition: ReturnCondition;
+  returnCondition?: ReturnCondition;
+
+  @IsOptional()
+  @IsEnum(ReturnDisposition)
+  returnDisposition?: ReturnDisposition;
 
   @IsOptional()
   @IsString()
   comment?: string;
+
+  @IsOptional()
+  @IsString()
+  exceptionReason?: string;
 }
 
 export class CreateDechargeDto {
@@ -76,7 +88,6 @@ export class CreateDechargeDto {
   comments?: string;
 
   @IsArray()
-  @ArrayMinSize(1, { message: 'Au moins un équipement restitué doit être ajouté.' })
   @ValidateNested({ each: true })
   @Type(() => DechargeMaterialItemDto)
   items: DechargeMaterialItemDto[];

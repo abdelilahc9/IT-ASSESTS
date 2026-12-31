@@ -4,10 +4,11 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
-import { Document, DocumentFileType, DocumentStatus, DocumentType } from '@prisma/client';
+import { Document, DocumentFileType, DocumentStatus, DocumentType, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { NumberingService } from '../numbering/numbering.service';
 import { PdfService } from '../pdf/pdf.service';
@@ -20,6 +21,7 @@ import { CreateAffectationDto } from './dto/create-affectation.dto';
 import { CreateDechargeDto } from './dto/create-decharge.dto';
 import { CreateRemplacementDto } from './dto/create-remplacement.dto';
 import { EmployeeSnapshotDto } from './dto/employee-snapshot.dto';
+import { JiraService } from '../jira/jira.service';
 import { renderAffectationHtml } from '../pdf/templates/affectation.template';
 import { renderDechargeHtml } from '../pdf/templates/decharge.template';
 import { renderRemplacementHtml } from '../pdf/templates/remplacement.template';
@@ -46,16 +48,39 @@ const REPLACEMENT_REASON_LABELS: Record<string, string> = {
   AUTRE: 'Autre',
 };
 
+type DocumentDetails = Prisma.DocumentGetPayload<{
+  include: {
+    items: { include: { exceptionApprovedBy: { select: { displayName: true } } } };
+    signedFiles: true;
+    files: true;
+    reminders: { include: { createdBy: { select: { displayName: true } } } };
+    statusHistory: { include: { changedBy: { select: { displayName: true } } } };
+  };
+}>;
+
+export interface DocumentWorkQueueAction {
+  id: string;
+  documentId: string;
+  itemId?: string;
+  reference: string;
+  employeeName: string;
+  action: 'RETRY_PDF' | 'SIGNATURE_FOLLOWUP' | 'VERIFY_AND_ARCHIVE' | 'APPROVE_EXCEPTION';
+  label: string;
+  itemName?: string;
+  exceptionReason?: string | null;
+  createdAt: Date;
+  nextDueAt?: Date;
+  overdue: boolean;
+  lastReminderAt?: Date | null;
+}
+
 /**
  * Service métier générique pour les 3 types de documents (Affectation,
  * Décharge/Offboarding, Remplacement).
  *
- * V1 : la saisie est entièrement manuelle. Ce service ne fait plus AUCUN
- * appel à Jira pour valider ou compléter l'employé/le matériel — toutes les
- * informations proviennent directement des DTO envoyés par le wizard. Les
- * briques Jira (JiraModule, IJiraProvider, Mock/LiveJiraProvider) restent
- * disponibles ailleurs dans l'application pour une future V2, mais ne sont
- * plus sollicitées ici.
+ * Les données métier sont reçues en snapshot depuis le wizard. L'offboarding
+ * vérifie côté serveur la correspondance Entra/Jira et l'exhaustivité de sa
+ * checklist avant de créer le document.
  *
  * Les informations saisies sont figées en snapshot dès la création : un
  * document créé aujourd'hui continue d'afficher exactement les mêmes
@@ -63,8 +88,11 @@ const REPLACEMENT_REASON_LABELS: Record<string, string> = {
  */
 @Injectable()
 export class DocumentsService {
+  private readonly logger = new Logger(DocumentsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
+    private readonly jiraService: JiraService,
     private readonly numberingService: NumberingService,
     private readonly pdfService: PdfService,
     private readonly qrCodeService: QrCodeService,
@@ -84,7 +112,7 @@ export class DocumentsService {
     idempotencyKey?: string,
   ): Promise<Document> {
     const existing = await this.findByIdempotencyKey(idempotencyKey);
-    if (existing) return existing;
+    if (existing) return this.returnExistingOrRecover(existing, user);
 
     const reference = await this.numberingService.generateNextReference(DocumentType.AFFECTATION);
 
@@ -101,6 +129,7 @@ export class DocumentsService {
         comments: dto.comments,
         items: {
           create: dto.items.map((item) => ({
+            jiraAssetId: item.jiraAssetId,
             assetTypeSnapshot: item.materialType,
             assetNameSnapshot: item.model
               ? `${item.materialType} ${item.model}`
@@ -139,7 +168,29 @@ export class DocumentsService {
     idempotencyKey?: string,
   ): Promise<Document> {
     const existing = await this.findByIdempotencyKey(idempotencyKey);
-    if (existing) return existing;
+    if (existing) return this.returnExistingOrRecover(existing, user);
+
+    if (dto.items.length === 0 && !dto.isOffboarding) {
+      throw new BadRequestException('Au moins un équipement doit être ajouté.');
+    }
+
+    if (dto.isOffboarding) {
+      await this.validateOffboardingInventory(dto, user);
+      for (const item of dto.items) {
+        const needsApproval = this.requiresOffboardingApproval(item.returnDisposition, item.returnCondition);
+        if (!item.returnDisposition) {
+          throw new BadRequestException('Chaque matériel de l’offboarding doit avoir un résultat.');
+        }
+        if (item.returnDisposition === 'RETURNED' && !item.returnCondition) {
+          throw new BadRequestException('L’état de chaque matériel restitué est obligatoire.');
+        }
+        if (needsApproval && !item.exceptionReason?.trim()) {
+          throw new BadRequestException(
+            'Un motif est obligatoire pour toute perte, détérioration ou non-restitution.',
+          );
+        }
+      }
+    }
 
     const reference = await this.numberingService.generateNextReference(DocumentType.DECHARGE);
 
@@ -157,6 +208,7 @@ export class DocumentsService {
         comments: dto.comments,
         items: {
           create: dto.items.map((item) => ({
+            jiraAssetId: item.jiraAssetId,
             assetTypeSnapshot: item.materialType,
             assetNameSnapshot: item.model
               ? `${item.materialType} ${item.model}`
@@ -166,6 +218,8 @@ export class DocumentsService {
             assetTagSnapshot: item.assetTag,
             serialNumberSnapshot: item.serialNumber,
             returnCondition: item.returnCondition,
+            returnDisposition: item.returnDisposition ?? 'RETURNED',
+            exceptionReason: item.exceptionReason?.trim() || null,
             comment: item.comment,
           })),
         },
@@ -200,7 +254,7 @@ export class DocumentsService {
     idempotencyKey?: string,
   ): Promise<Document> {
     const existing = await this.findByIdempotencyKey(idempotencyKey);
-    if (existing) return existing;
+    if (existing) return this.returnExistingOrRecover(existing, user);
 
     const reference = await this.numberingService.generateNextReference(DocumentType.REMPLACEMENT);
 
@@ -218,6 +272,8 @@ export class DocumentsService {
         comments: dto.comments,
         items: {
           create: dto.items.map((item) => ({
+            jiraAssetId: item.replacement.jiraAssetId,
+            previousJiraAssetId: item.previous.jiraAssetId,
             assetTypeSnapshot: item.replacement.materialType,
             assetNameSnapshot: item.replacement.model
               ? `${item.replacement.materialType} ${item.replacement.model}`
@@ -251,20 +307,19 @@ export class DocumentsService {
   }
 
   // ---------------------------------------------------------------------
-  // Construction du snapshot employé (saisie manuelle)
+  // Construction du snapshot employé (Entra ou saisie manuelle de secours)
   // ---------------------------------------------------------------------
 
   private buildEmployeeSnapshotData(employee: EmployeeSnapshotDto) {
     const fullName = `${employee.lastName.toUpperCase()} ${employee.firstName}`.trim();
     return {
+      employeeExternalId: employee.externalId,
       employeeNameSnapshot: fullName,
       employeeEmailSnapshot: employee.email,
       employeeNumberSnapshot: employee.employeeNumber,
       employeeDepartmentSnapshot: employee.department,
       employeeJobTitleSnapshot: employee.jobTitle,
       employeeSiteSnapshot: employee.site,
-      // employeeExternalId reste null en V1 (saisie manuelle, pas de
-      // source Jira). Redeviendra pertinent avec l'intégration Jira future.
     };
   }
 
@@ -273,6 +328,40 @@ export class DocumentsService {
   // ---------------------------------------------------------------------
 
   private async generateAndAttachPdf(documentId: string, user: AuthenticatedUser): Promise<void> {
+    const claim = await this.prisma.document.updateMany({
+      where: {
+        id: documentId,
+        status: DocumentStatus.DRAFT,
+        OR: [
+          { pdfGenerationStatus: { in: ['PENDING', 'FAILED'] } },
+          {
+            pdfGenerationStatus: 'GENERATING',
+            updatedAt: { lt: new Date(Date.now() - 15 * 60 * 1000) },
+          },
+        ],
+      },
+      data: { pdfGenerationStatus: 'GENERATING', pdfGenerationError: null },
+    });
+    if (claim.count !== 1) {
+      throw new ConflictException('La génération PDF est déjà en cours ou le document ne peut pas être régénéré.');
+    }
+
+    try {
+      await this.renderAndStorePdf(documentId, user);
+    } catch (error) {
+      await this.prisma.document.update({
+        where: { id: documentId },
+        data: {
+          pdfGenerationStatus: 'FAILED',
+          pdfGenerationError: 'Échec de génération du PDF. Vous pouvez relancer la génération.',
+        },
+      });
+      this.logger.error(`Échec génération PDF pour ${documentId}`, error instanceof Error ? error.stack : undefined);
+      throw error;
+    }
+  }
+
+  private async renderAndStorePdf(documentId: string, user: AuthenticatedUser): Promise<void> {
     const document = await this.prisma.document.findUniqueOrThrow({
       where: { id: documentId },
       include: { items: true },
@@ -335,7 +424,8 @@ export class DocumentsService {
           assetTag: item.assetTagSnapshot ?? undefined,
           serialNumber: item.serialNumberSnapshot,
           returnCondition: RETURN_CONDITION_LABELS[item.returnCondition ?? 'AUTRE'],
-          comment: item.comment ?? undefined,
+          returnDisposition: item.returnDisposition ?? undefined,
+          comment: [item.exceptionReason, item.comment].filter(Boolean).join(' — ') || undefined,
         })),
         engagementText,
         qrCodeDataUrl,
@@ -390,10 +480,24 @@ export class DocumentsService {
     const checksum = crypto.createHash('sha256').update(pdfBuffer).digest('hex');
 
     await this.prisma.$transaction(async (tx) => {
-      await tx.document.update({
-        where: { id: document.id },
-        data: { originalPdfPath: stored.storagePath, status: DocumentStatus.GENERATED },
+      const updated = await tx.document.updateMany({
+        where: {
+          id: document.id,
+          status: DocumentStatus.DRAFT,
+          pdfGenerationStatus: 'GENERATING',
+        },
+        data: {
+          originalPdfPath: stored.storagePath,
+          status: DocumentStatus.GENERATED,
+          pdfGenerationStatus: 'READY',
+          pdfGenerationError: null,
+        },
       });
+      if (updated.count !== 1) {
+        throw new ConflictException(
+          'Le document a changé de statut pendant la génération du PDF ; le résultat a été rejeté.',
+        );
+      }
       // Nouvelle table générique DocumentFile : les nouveaux développements
       // (dont l'affichage détaillé du document et le futur remplacement de
       // SignedFile) s'appuient sur cette table. originalPdfPath reste
@@ -451,6 +555,22 @@ export class DocumentsService {
   private async findByIdempotencyKey(idempotencyKey?: string): Promise<Document | null> {
     if (!idempotencyKey) return null;
     return this.prisma.document.findUnique({ where: { idempotencyKey } });
+  }
+
+  private async returnExistingOrRecover(
+    existing: Document,
+    user: AuthenticatedUser,
+  ): Promise<Document> {
+    if (existing.status !== DocumentStatus.DRAFT) return existing;
+    if (
+      existing.pdfGenerationStatus === 'READY' ||
+      (existing.pdfGenerationStatus === 'GENERATING' &&
+        existing.updatedAt.getTime() >= Date.now() - 15 * 60 * 1000)
+    ) {
+      return existing;
+    }
+    await this.generateAndAttachPdf(existing.id, user);
+    return this.getByIdOrThrow(existing.id, user);
   }
 
   // ---------------------------------------------------------------------
@@ -514,14 +634,21 @@ export class DocumentsService {
    * charges), mais l'accès est TOUJOURS vérifié via un guard backend
    * (JwtAuthGuard + RolesGuard), jamais par la simple connaissance de l'ID.
    */
-  async getByIdOrThrow(id: string, _user: AuthenticatedUser): Promise<Document> {
+  async getByIdOrThrow(id: string, _user: AuthenticatedUser): Promise<DocumentDetails> {
     const document = await this.prisma.document.findUnique({
       where: { id },
       include: {
-        items: true,
+        items: { include: { exceptionApprovedBy: { select: { displayName: true } } } },
         signedFiles: true,
         files: true,
-        statusHistory: { orderBy: { changedAt: 'asc' } },
+        reminders: {
+          orderBy: { createdAt: 'desc' },
+          include: { createdBy: { select: { displayName: true } } },
+        },
+        statusHistory: {
+          orderBy: { changedAt: 'asc' },
+          include: { changedBy: { select: { displayName: true } } },
+        },
       },
     });
     if (!document) {
@@ -558,11 +685,26 @@ export class DocumentsService {
     if (document.status !== DocumentStatus.SIGNED) {
       throw new BadRequestException('Seul un document SIGNED peut être archivé.');
     }
+    if (
+      document.isOffboarding &&
+      document.items.some(
+        (item) =>
+          this.requiresOffboardingApproval(item.returnDisposition, item.returnCondition) &&
+          !item.exceptionApprovedAt,
+      )
+    ) {
+      throw new BadRequestException(
+        'Les exceptions de restitution doivent être approuvées par un IT Manager avant archivage.',
+      );
+    }
     const updated = await this.prisma.$transaction(async (tx) => {
-      const doc = await tx.document.update({
-        where: { id },
+      const changed = await tx.document.updateMany({
+        where: { id, status: DocumentStatus.SIGNED },
         data: { status: DocumentStatus.ARCHIVED, archivedAt: new Date() },
       });
+      if (changed.count !== 1) {
+        throw new ConflictException('Le statut du document a changé. Actualisez puis réessayez.');
+      }
       await tx.documentStatusHistory.create({
         data: {
           documentId: id,
@@ -571,7 +713,7 @@ export class DocumentsService {
           changedById: user.userId,
         },
       });
-      return doc;
+      return tx.document.findUniqueOrThrow({ where: { id } });
     });
     await this.auditService.record({
       userId: user.userId,
@@ -600,14 +742,17 @@ export class DocumentsService {
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const doc = await tx.document.update({
-        where: { id },
+      const changed = await tx.document.updateMany({
+        where: { id, status: document.status },
         data: {
           status: DocumentStatus.CANCELLED,
           cancelledAt: new Date(),
           cancelReason: reason,
         },
       });
+      if (changed.count !== 1) {
+        throw new ConflictException('Le statut du document a changé. Actualisez puis réessayez.');
+      }
       await tx.documentStatusHistory.create({
         data: {
           documentId: id,
@@ -617,7 +762,7 @@ export class DocumentsService {
           note: reason,
         },
       });
-      return doc;
+      return tx.document.findUniqueOrThrow({ where: { id } });
     });
 
     await this.auditService.record({
@@ -638,9 +783,30 @@ export class DocumentsService {
     auditAction: AuditAction = AuditAction.CHANGE_STATUS,
   ): Promise<Document> {
     const document = await this.getByIdOrThrow(id, user);
+    const allowedFrom: Partial<Record<DocumentStatus, DocumentStatus[]>> = {
+      [DocumentStatus.PRINTED]: [DocumentStatus.GENERATED],
+      [DocumentStatus.WAITING_SIGNATURE]: [DocumentStatus.GENERATED, DocumentStatus.PRINTED],
+    };
+    if (document.status === toStatus) return document;
+    if (!allowedFrom[toStatus]?.includes(document.status)) {
+      throw new ConflictException(
+        `Transition de statut interdite : ${document.status} → ${toStatus}.`,
+      );
+    }
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const doc = await tx.document.update({ where: { id }, data: { status: toStatus } });
+      const changed = await tx.document.updateMany({
+        where: { id, status: document.status },
+        data: {
+          status: toStatus,
+          ...(toStatus === DocumentStatus.WAITING_SIGNATURE
+            ? { signatureDueAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) }
+            : {}),
+        },
+      });
+      if (changed.count !== 1) {
+        throw new ConflictException('Le statut du document a changé. Actualisez puis réessayez.');
+      }
       await tx.documentStatusHistory.create({
         data: {
           documentId: id,
@@ -649,7 +815,7 @@ export class DocumentsService {
           changedById: user.userId,
         },
       });
-      return doc;
+      return tx.document.findUniqueOrThrow({ where: { id } });
     });
 
     await this.auditService.record({
@@ -661,5 +827,234 @@ export class DocumentsService {
     });
 
     return updated;
+  }
+
+  async retryPdfGeneration(id: string, user: AuthenticatedUser): Promise<Document> {
+    const document = await this.getByIdOrThrow(id, user);
+    if (document.status !== DocumentStatus.DRAFT || document.originalPdfPath) {
+      throw new ConflictException('Seul un brouillon sans PDF peut être relancé.');
+    }
+    await this.generateAndAttachPdf(id, user);
+    return this.getByIdOrThrow(id, user);
+  }
+
+  async approveOffboardingException(
+    documentId: string,
+    itemId: string,
+    note: string | undefined,
+    user: AuthenticatedUser,
+  ) {
+    const document = await this.getByIdOrThrow(documentId, user);
+    if (!document.isOffboarding || document.status === DocumentStatus.ARCHIVED || document.status === DocumentStatus.CANCELLED) {
+      throw new ConflictException('Ce dossier ne permet pas l’approbation d’une exception.');
+    }
+    const item = document.items.find((entry) => entry.id === itemId);
+    if (!item) throw new NotFoundException('Équipement introuvable dans cette checklist.');
+    if (!this.requiresOffboardingApproval(item.returnDisposition, item.returnCondition)) {
+      throw new BadRequestException('Cet équipement ne nécessite pas d’approbation.');
+    }
+    if (!item.exceptionReason?.trim()) {
+      throw new BadRequestException('Le motif de l’exception doit être renseigné.');
+    }
+    if (item.exceptionApprovedAt) {
+      throw new ConflictException('Cette exception est déjà approuvée.');
+    }
+
+    const approval = await this.prisma.documentItem.updateMany({
+      where: { id: itemId, documentId, exceptionApprovedAt: null },
+      data: {
+        exceptionApprovedAt: new Date(),
+        exceptionApprovedById: user.userId,
+        ...(note?.trim() ? { exceptionApprovalNote: note.trim() } : {}),
+      },
+    });
+    if (approval.count !== 1) {
+      throw new ConflictException('Cette exception a déjà été traitée. Actualisez la page.');
+    }
+    await this.auditService.record({
+      userId: user.userId,
+      action: AuditAction.CHANGE_STATUS,
+      entityType: 'DocumentItem',
+      entityId: itemId,
+      metadata: { documentId, action: 'OFFBOARDING_EXCEPTION_APPROVED' },
+    });
+    return this.getByIdOrThrow(documentId, user);
+  }
+
+  private requiresOffboardingApproval(disposition?: string | null, condition?: string | null): boolean {
+    return (
+      disposition === 'NOT_RETURNED' ||
+      condition === 'ENDOMMAGE' ||
+      condition === 'EN_PANNE' ||
+      condition === 'PERDU'
+    );
+  }
+
+  private async validateOffboardingInventory(dto: CreateDechargeDto, user: AuthenticatedUser) {
+    const email = dto.employee.email?.trim().toLocaleLowerCase();
+    if (!dto.employee.externalId || !email) {
+      throw new BadRequestException(
+        'Sélectionnez le collaborateur depuis l’annuaire de référence avant de créer un offboarding.',
+      );
+    }
+
+    const employees = await this.jiraService.searchEmployees(email, user.userId);
+    const jiraEmployee = employees.find(
+      (employee) => employee.email.toLocaleLowerCase() === email,
+    );
+    if (!jiraEmployee) {
+      throw new ConflictException(
+        'La correspondance Entra/Jira du collaborateur est absente ; l’exhaustivité de la checklist ne peut pas être vérifiée.',
+      );
+    }
+
+    const assignedAssets = await this.jiraService.getAssetsByEmployee(
+      jiraEmployee.jiraAccountId,
+      user.userId,
+    );
+    const submittedIds = dto.items.map((item) => item.jiraAssetId);
+    if (submittedIds.some((id) => !id) || new Set(submittedIds).size !== submittedIds.length) {
+      throw new BadRequestException(
+        'Chaque ligne d’offboarding doit provenir de Jira Assets et apparaître une seule fois.',
+      );
+    }
+    const assignedIds = new Set(assignedAssets.map((asset) => asset.jiraAssetId));
+    if (
+      assignedIds.size !== submittedIds.length ||
+      submittedIds.some((id) => !id || !assignedIds.has(id))
+    ) {
+      throw new ConflictException(
+        'La checklist ne correspond pas à tous les équipements actuellement attribués dans Jira Assets. Rechargez la liste.',
+      );
+    }
+  }
+
+  async recordReminder(documentId: string, note: string, user: AuthenticatedUser) {
+    const document = await this.getByIdOrThrow(documentId, user);
+    if (document.status !== DocumentStatus.WAITING_SIGNATURE) {
+      throw new ConflictException('Une relance n’est possible que lorsque la signature est en attente.');
+    }
+    const reminder = await this.prisma.documentReminder.create({
+      data: { documentId, createdById: user.userId, note: note.trim() },
+      include: { createdBy: { select: { displayName: true } } },
+    });
+    await this.auditService.record({
+      userId: user.userId,
+      action: AuditAction.CHANGE_STATUS,
+      entityType: 'Document',
+      entityId: documentId,
+      metadata: { action: 'SIGNATURE_REMINDER_RECORDED', reminderId: reminder.id },
+    });
+    return reminder;
+  }
+
+  async getWorkQueue() {
+    const documents = await this.prisma.document.findMany({
+      where: {
+        status: { in: [DocumentStatus.DRAFT, DocumentStatus.WAITING_SIGNATURE, DocumentStatus.SIGNED] },
+      },
+      include: {
+        items: { include: { exceptionApprovedBy: { select: { displayName: true } } } },
+        reminders: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+      orderBy: { updatedAt: 'asc' },
+    });
+    const now = Date.now();
+    const actions = documents.flatMap((document) => {
+      const rows: DocumentWorkQueueAction[] = [];
+      if (
+        document.status === DocumentStatus.DRAFT &&
+        (document.pdfGenerationStatus === 'FAILED' ||
+          document.pdfGenerationStatus === 'PENDING' ||
+          (document.pdfGenerationStatus === 'GENERATING' &&
+            document.updatedAt.getTime() < now - 15 * 60 * 1000))
+      ) {
+        rows.push({
+          id: `${document.id}:pdf`,
+          documentId: document.id,
+          reference: document.reference,
+          employeeName: document.employeeNameSnapshot,
+          action: 'RETRY_PDF',
+          label: 'Relancer le PDF',
+          createdAt: document.updatedAt,
+          overdue: false,
+        });
+      }
+      if (document.status === DocumentStatus.WAITING_SIGNATURE) {
+        const lastReminder = document.reminders[0]?.createdAt;
+        const nextDue = new Date(
+          (lastReminder ?? document.signatureDueAt ?? document.createdAt).getTime() +
+            (lastReminder ? 7 : 0) * 24 * 60 * 60 * 1000,
+        );
+        rows.push({
+          id: `${document.id}:signature`,
+          documentId: document.id,
+          reference: document.reference,
+          employeeName: document.employeeNameSnapshot,
+          action: 'SIGNATURE_FOLLOWUP',
+          label: 'Suivre la signature',
+          createdAt: document.updatedAt,
+          nextDueAt: nextDue,
+          overdue: nextDue.getTime() < now,
+          lastReminderAt: lastReminder ?? null,
+        });
+      }
+      if (document.status === DocumentStatus.SIGNED) {
+        rows.push({
+          id: `${document.id}:archive`,
+          documentId: document.id,
+          reference: document.reference,
+          employeeName: document.employeeNameSnapshot,
+          action: 'VERIFY_AND_ARCHIVE',
+          label: 'Vérifier le scan et archiver',
+          createdAt: document.updatedAt,
+          overdue: false,
+        });
+      }
+      for (const item of document.items) {
+        if (
+          document.isOffboarding &&
+          this.requiresOffboardingApproval(item.returnDisposition, item.returnCondition) &&
+          !item.exceptionApprovedAt
+        ) {
+          rows.push({
+            id: `${document.id}:exception:${item.id}`,
+            documentId: document.id,
+            itemId: item.id,
+            reference: document.reference,
+            employeeName: document.employeeNameSnapshot,
+            action: 'APPROVE_EXCEPTION',
+            label: 'Approuver une exception',
+            itemName: item.assetNameSnapshot,
+            exceptionReason: item.exceptionReason,
+            createdAt: document.updatedAt,
+            overdue: false,
+          });
+        }
+      }
+      return rows;
+    });
+    return actions.sort((a, b) => {
+      if (a.overdue !== b.overdue) return a.overdue ? -1 : 1;
+      return a.createdAt.getTime() - b.createdAt.getTime();
+    });
+  }
+
+  async getOperationalHistory() {
+    return this.prisma.documentStatusHistory.findMany({
+      orderBy: { changedAt: 'desc' },
+      take: 200,
+      include: {
+        changedBy: { select: { displayName: true } },
+        document: {
+          select: {
+            id: true,
+            reference: true,
+            type: true,
+            employeeNameSnapshot: true,
+          },
+        },
+      },
+    });
   }
 }

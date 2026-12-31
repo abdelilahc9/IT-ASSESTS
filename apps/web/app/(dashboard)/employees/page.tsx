@@ -4,8 +4,8 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/api-client';
 
-interface JiraEmployee {
-  jiraAccountId: string;
+interface DirectoryEmployee {
+  externalId: string;
   fullName: string;
   email: string;
   employeeNumber?: string;
@@ -14,7 +14,7 @@ interface JiraEmployee {
 
 export default function EmployeesPage() {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<JiraEmployee[]>([]);
+  const [results, setResults] = useState<DirectoryEmployee[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,7 +23,7 @@ export default function EmployeesPage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await apiFetch<JiraEmployee[]>(`/employees?q=${encodeURIComponent(query)}`);
+      const data = await apiFetch<DirectoryEmployee[]>(`/employees?q=${encodeURIComponent(query)}`);
       setResults(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur de recherche.');
@@ -67,14 +67,14 @@ export default function EmployeesPage() {
           </thead>
           <tbody className="divide-y divide-slate-100">
             {results.map((emp) => (
-              <tr key={emp.jiraAccountId}>
+              <tr key={emp.externalId}>
                 <td className="px-4 py-2 font-medium text-slate-800">{emp.fullName}</td>
                 <td className="px-4 py-2 text-slate-600">{emp.email}</td>
                 <td className="px-4 py-2 text-slate-600">{emp.employeeNumber ?? '-'}</td>
                 <td className="px-4 py-2 text-slate-600">{emp.department ?? '-'}</td>
                 <td className="px-4 py-2 text-right">
                   <Link
-                    href={`/employees/${emp.jiraAccountId}`}
+                    href={`/employees/${emp.externalId}`}
                     className="text-brand-600 hover:underline"
                   >
                     Voir la fiche

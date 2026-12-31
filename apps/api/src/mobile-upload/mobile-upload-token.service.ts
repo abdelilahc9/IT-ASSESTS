@@ -52,6 +52,11 @@ export class MobileUploadTokenService {
         'Impossible de créer un lien de scan pour un document archivé ou annulé.',
       );
     }
+    if (document.status !== DocumentStatus.WAITING_SIGNATURE) {
+      throw new GoneException(
+        'Le document doit être en attente de signature avant de créer un lien de scan.',
+      );
+    }
 
     const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url');
     const tokenHash = this.hash(token);

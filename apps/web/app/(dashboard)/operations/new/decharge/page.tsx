@@ -18,6 +18,16 @@ import {
 } from '@/components/wizard/MaterialLineEditor';
 import { RETURN_CONDITIONS } from '@/lib/material-types';
 
+interface AssignedAsset {
+  jiraAssetId: string;
+  assetType: string;
+  assetName: string;
+  brand?: string;
+  model: string;
+  assetTag?: string;
+  serialNumber: string;
+}
+
 const STEPS = ['Utilisateur', 'Matériels restitués', 'Prévisualisation', 'Confirmation'];
 
 function conditionLabel(value: string): string {
@@ -48,6 +58,8 @@ function DechargeWizardContent() {
   const [comments, setComments] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
+  const [loadingAssets, setLoadingAssets] = useState(false);
+  const [assetsLoaded, setAssetsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdReference, setCreatedReference] = useState<string | null>(null);
   const [createdId, setCreatedId] = useState<string | null>(null);
@@ -57,6 +69,14 @@ function DechargeWizardContent() {
   );
 
   const validLines = lines.filter(isMaterialLineValid);
+  const checklistValid =
+    !isOffboarding ||
+    validLines.every((line) => {
+      const needsReason =
+        line.returnDisposition === 'NOT_RETURNED' ||
+        ['EN_PANNE', 'ENDOMMAGE', 'PERDU'].includes(line.returnCondition);
+      return !needsReason || line.exceptionReason.trim().length > 0;
+    });
 
   async function handleConfirm() {
     setSubmitting(true);
@@ -71,12 +91,16 @@ function DechargeWizardContent() {
           isOffboarding,
           comments: comments || undefined,
           items: validLines.map((line) => ({
+            jiraAssetId: line.jiraAssetId,
             materialType: line.materialType,
             brand: line.brand || undefined,
             model: line.model || undefined,
             assetTag: line.assetTag || undefined,
             serialNumber: line.serialNumber,
-            returnCondition: line.returnCondition,
+            returnCondition:
+              line.returnDisposition === 'RETURNED' ? line.returnCondition : undefined,
+            returnDisposition: line.returnDisposition,
+            exceptionReason: line.exceptionReason.trim() || undefined,
             comment: line.comment || undefined,
           })),
         }),
@@ -88,6 +112,37 @@ function DechargeWizardContent() {
       setError(err instanceof Error ? err.message : 'Erreur lors de la création.');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function loadAssignedAssets() {
+    if (!employee.externalId) return;
+    setLoadingAssets(true);
+    setError(null);
+    try {
+      const assets = await apiFetch<AssignedAsset[]>(
+        `/employees/${encodeURIComponent(employee.externalId)}/assets`,
+      );
+      setAssetsLoaded(true);
+      if (assets.length === 0) {
+        setLines([]);
+        return;
+      }
+      setLines(
+        assets.map((asset) => ({
+          ...createEmptyMaterialLine(),
+          jiraAssetId: asset.jiraAssetId,
+          materialType: asset.assetType,
+          brand: asset.brand ?? '',
+          model: asset.model,
+          assetTag: asset.assetTag ?? '',
+          serialNumber: asset.serialNumber,
+        })),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de charger les équipements Jira.');
+    } finally {
+      setLoadingAssets(false);
     }
   }
 
@@ -113,7 +168,19 @@ function DechargeWizardContent() {
 
       {step === 0 && (
         <div>
-          <EmployeeFields value={employee} onChange={setEmployee} />
+          <EmployeeFields
+            value={employee}
+            onChange={(value) => {
+              setEmployee(value);
+              setAssetsLoaded(false);
+            }}
+          />
+          {isOffboarding && !employee.externalId && (
+            <p className="mt-3 text-sm text-amber-700">
+              Pour garantir l’exhaustivité de l’offboarding, sélectionnez le collaborateur depuis
+              l’annuaire de référence.
+            </p>
+          )}
           <div className="mt-4">
             <label className="mb-1 block text-sm font-medium text-slate-700">Date</label>
             <input
@@ -126,7 +193,7 @@ function DechargeWizardContent() {
           <div className="mt-6 flex justify-end">
             <button
               onClick={() => setStep(1)}
-              disabled={!isEmployeeValid(employee)}
+              disabled={!isEmployeeValid(employee) || (isOffboarding && !employee.externalId)}
               className="rounded-md bg-brand-500 px-4 py-2 text-sm font-medium text-white hover:bg-brand-600 disabled:opacity-50"
             >
               Continuer
@@ -137,12 +204,35 @@ function DechargeWizardContent() {
 
       {step === 1 && (
         <div>
-          <MaterialLineEditor
-            lines={lines}
-            onChange={setLines}
-            showReturnCondition
-            title="Matériels restitués"
-          />
+          {isOffboarding && employee.externalId && (
+            <div className="mb-4 rounded-md border border-blue-200 bg-blue-50 p-3">
+              <p className="mb-2 text-sm text-blue-800">
+                Chargez la liste connue des équipements affectés depuis Jira Assets, puis indiquez
+                le résultat pour chaque ligne.
+              </p>
+              <button
+                type="button"
+                onClick={loadAssignedAssets}
+                disabled={loadingAssets}
+                className="rounded-md border border-blue-500 px-3 py-2 text-sm font-medium text-blue-700 disabled:opacity-50"
+              >
+                {loadingAssets ? 'Chargement...' : 'Charger les équipements attribués'}
+              </button>
+            </div>
+          )}
+          {isOffboarding && assetsLoaded && lines.length === 0 ? (
+            <p className="rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">
+              Aucun équipement n’est actuellement attribué à ce collaborateur dans Jira Assets. Le
+              dossier d’offboarding peut continuer avec une checklist vide.
+            </p>
+          ) : (
+            <MaterialLineEditor
+              lines={lines}
+              onChange={setLines}
+              showReturnCondition
+              title="Checklist des équipements"
+            />
+          )}
           <div className="mt-4">
             <label className="mb-1 block text-sm font-medium text-slate-700">
               Commentaires (optionnel)
@@ -160,7 +250,9 @@ function DechargeWizardContent() {
             </button>
             <button
               onClick={() => setStep(2)}
-              disabled={validLines.length === 0}
+              disabled={
+                (validLines.length === 0 && !(isOffboarding && assetsLoaded)) || !checklistValid
+              }
               className="rounded-md bg-brand-500 px-4 py-2 text-sm font-medium text-white hover:bg-brand-600 disabled:opacity-50"
             >
               Continuer
@@ -209,8 +301,13 @@ function DechargeWizardContent() {
                   </div>
                   <div className="text-xs text-slate-500">
                     Asset : {line.assetTag || '-'} · SN : {line.serialNumber} · État :{' '}
-                    {conditionLabel(line.returnCondition)}
+                    {line.returnDisposition === 'NOT_RETURNED'
+                      ? 'Non restitué'
+                      : conditionLabel(line.returnCondition)}
                   </div>
+                  {line.exceptionReason && (
+                    <div className="text-xs text-amber-700">Motif : {line.exceptionReason}</div>
+                  )}
                 </li>
               ))}
             </ul>

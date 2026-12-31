@@ -15,6 +15,10 @@ import { EmployeeSnapshotDto } from './employee-snapshot.dto';
  * toutes les informations viennent directement du formulaire du technicien.
  */
 export class MaterialItemDto {
+  @IsOptional()
+  @IsString()
+  jiraAssetId?: string;
+
   @IsString()
   @MinLength(1, { message: 'Le type de matériel est obligatoire.' })
   materialType: string;

@@ -1,0 +1,287 @@
+@startuml ITAM_Architecture
+title IT Asset Document Manager - System Architecture
+left to right direction
+skinparam componentStyle rectangle
+
+actor "IT Agent" as Agent
+actor "IT Manager" as Manager
+actor "Collaborator" as Employee
+
+package "Application" {
+  component "Next.js Web UI\n:3000" as Web
+  component "NestJS REST API\n:3001\nJWT + role guards" as API
+  component "Employee Directory\nProvider" as Directory
+  component "Jira Assets\nProvider" as Jira
+  component "PDF + QR Services\nPuppeteer / Chromium" as Pdf
+  component "Storage Provider\nLocal in development" as Storage
+  database "PostgreSQL\nPrisma" as DB
+}
+
+cloud "Microsoft Entra ID\n(optional live directory)" as Entra
+cloud "Jira Assets\n(mock available;\nlive provider not enabled)" as JiraCloud
+
+Agent --> Web : Create and process documents
+Manager --> Web : Approve offboarding exceptions
+Employee --> Web : Sign paper document\nand return scan
+Web --> API : REST / JSON\nJWT-protected requests
+API --> DB : Users, documents,\nsnapshots, audit, history
+API --> Directory : Search/select employee
+Directory --> Entra : Microsoft Graph\n(client credentials)
+API --> Jira : Search assets and assignments
+Jira --> JiraCloud : Read-only provider calls
+API --> Pdf : Render PDF and QR
+Pdf --> API : Generated PDF bytes
+API --> Storage : Store generated PDF and signed scans
+Web --> API : Public mobile-upload page\nuses one-time token
+
+note right of Entra
+  EMPLOYEE_DIRECTORY_MODE=mock or entra.
+  Entra live requires Graph credentials
+  and User.Read.All permission.
+end note
+
+note bottom of JiraCloud
+  Jira Assets live is currently a stub.
+  Local workflows use the mock provider.
+  No Jira write operations are made.
+end note
+
+note bottom of Storage
+  Signed scans keep declared signer name,
+  role and date. These fields do not
+  verify identity or certify an e-signature.
+end note
+@enduml
+
+@startuml ITAM_Business_Workflow
+title IT Asset Document Manager - End-to-End Business Workflow
+autonumber
+
+actor "IT Agent" as Agent
+actor "IT Manager" as Manager
+actor "Collaborator" as Employee
+participant "Next.js Web UI" as Web
+participant "NestJS API" as API
+participant "Employee Directory\n(Entra / mock)" as Directory
+participant "Jira Assets\n(mock; live pending)" as Jira
+database "PostgreSQL" as DB
+participant "PDF / QR Service" as Pdf
+participant "Document Storage" as Storage
+
+== Authentication and operation ==
+Agent -> Web : Sign in
+Web -> API : POST /auth/login
+API -> DB : Validate local account and role
+DB --> API : Account and role
+API --> Web : JWT
+Agent -> Web : Choose Affectation, Decharge,\nor Remplacement
+
+Web -> API : Search employees
+API -> Directory : Search query
+Directory --> API : Employee results
+API --> Web : Employee choices
+alt Employee selected from directory
+  Agent -> Web : Select employee
+  Web -> API : Request employee details
+  API --> Web : External ID and employee attributes
+else Manual fallback
+  Agent -> Web : Enter employee details manually
+end
+
+alt Affectation or Remplacement
+  Web -> API : Search/select equipment
+  API -> Jira : Search Assets
+  Jira --> API : Equipment results
+  API --> Web : Equipment choices
+else Decharge / Offboarding
+  Web -> API : Load assigned assets for employee
+  API -> Jira : Match employee by email,\nthen get assigned assets
+  Jira --> API : Assigned equipment
+  API --> Web : Checklist with Jira asset IDs
+  Agent -> Web : Set return result for each item
+  opt Non-return, damage, loss or breakdown
+    Agent -> Web : Enter exception reason
+  end
+  Web -> API : Submit complete checklist
+  API -> Jira : Re-read current assignments
+  alt Employee/Jira mapping missing
+    API --> Web : Reject; cannot verify checklist completeness
+  else Checklist omits, duplicates or adds an unassigned asset
+    API --> Web : Reject; refresh assigned asset list
+  else Checklist matches current assigned assets
+    API --> Web : Checklist accepted
+  end
+end
+note over API,Web
+  A rejection ends the current request.
+  Document creation continues only after validation succeeds.
+end note
+
+== Document creation and PDF ==
+Agent -> Web : Submit operation
+Web -> API : POST document type + employee/equipment snapshots
+API -> DB : Create DRAFT, item snapshots and audit event
+DB --> API : Document reference and ID
+API -> Pdf : Render document PDF and verification QR
+Pdf --> API : Generated PDF bytes
+API -> Storage : Save generated PDF
+Storage --> API : Stored path
+alt PDF generation or storage fails
+  Pdf --> API : Error
+  API -> DB : Keep DRAFT; set PDF generation FAILED
+  API --> Web : Show error and retry action
+  Web --> Agent : Add item to "A traiter" queue
+  loop Retry until successful or operator stops
+    Agent -> Web : Retry PDF
+    Web -> API : POST /documents/{id}/retry-pdf
+    API -> Pdf : Regenerate and save
+    Pdf --> API : Generated PDF bytes
+    API -> Storage : Store PDF
+    Storage --> API : Stored path
+    API -> DB : Set PDF READY and document GENERATED
+    API --> Web : Retry succeeded
+  end
+else PDF generated
+  Pdf --> API : PDF ready
+  API -> DB : Set PDF state READY and document GENERATED
+  API --> Web : Document detail and PDF
+end
+note over API,Web
+  The signature workflow starts only after PDF generation succeeds.
+  If an operator defers the retry, the document stays in the work queue.
+end note
+
+== Signature collection ==
+opt Printed copy
+  Agent -> Web : Mark as PRINTED
+  Web -> API : PATCH /documents/{id}/printed
+  API -> DB : Compare-and-set status + history
+end
+Agent -> Web : Start signature follow-up
+Web -> API : Mark WAITING_SIGNATURE
+API -> DB : Set due date + append status history
+API --> Web : Signature pending
+
+alt Scan uploaded from PC
+  Agent -> Web : Upload PDF/JPG/PNG and declared signer metadata
+  Web -> API : POST signed file
+else Scan uploaded from mobile
+  Agent -> Web : Create temporary upload link
+  Web -> API : Request one-time upload token
+  API -> DB : Store token and expiry
+  API --> Web : Mobile URL / QR code
+  Employee -> Web : Open link and submit scan + declared metadata
+  Web -> API : Upload with one-time token
+  API -> API : Validate and consume token
+  opt Image files submitted
+    API -> Pdf : Convert images into signed PDF
+  end
+end
+API -> Storage : Store signed scan
+API -> DB : Append signed file metadata, checksum,\nstatus SIGNED and history
+API --> Web : Signature scan recorded
+note over API,DB
+  Signer name, role and date are declared values.
+  They do not authenticate the signer.
+end note
+
+opt Signature follow-up reminder
+  Agent -> Employee : Send reminder outside the application
+  Agent -> Web : Record reminder and note
+  Web -> API : POST /documents/{id}/reminders
+  API -> DB : Append reminder and audit event
+  note right of API
+    No email or SMS is sent by the application.
+  end note
+end
+
+== Exceptions, archival and verification ==
+opt Offboarding exception requires approval
+  Agent -> Web : Open exception for approval
+  Web -> Manager : Request IT Manager decision
+  Manager -> Web : Approve exception with optional note
+  Web -> API : PATCH item approval
+  API -> DB : Save approver, timestamp and note
+end
+
+alt Cancel before archival
+  Agent -> Web : Cancel with mandatory reason
+  Web -> API : PATCH /documents/{id}/cancel
+  API -> DB : Set CANCELLED and append history/audit
+else Archive signed document
+  Agent -> Web : Archive
+  Web -> API : PATCH /documents/{id}/archive
+  API -> DB : Verify SIGNED and all exceptions approved
+  alt Exception still pending
+    API --> Web : Reject archival
+  else Archival allowed
+    API -> DB : Set ARCHIVED and append history/audit
+    API --> Web : Archived document
+  end
+end
+
+Employee -> Web : Scan document verification QR
+Web -> API : GET /documents/verify/{qrToken}
+API -> DB : Find document by QR token
+DB --> API : Public verification data
+API --> Web : Verification result
+
+== Operational visibility ==
+Agent -> Web : Open "A traiter" or History
+Web -> API : GET work-queue / history
+API -> DB : Read statuses, due dates,\nreminders, exceptions and transitions
+DB --> API : Operational records
+API --> Web : Queue items / chronological history
+@enduml
+
+@startuml ITAM_Document_State
+title IT Asset Document Manager - Document Lifecycle
+hide empty description
+
+[*] --> DRAFT : Create document\nand save snapshots
+
+state DRAFT {
+  [*] --> PDF_PENDING
+  PDF_PENDING --> PDF_GENERATING : Start generation
+  PDF_GENERATING --> PDF_READY : PDF stored successfully
+  PDF_GENERATING --> PDF_FAILED : Render or storage failure
+  PDF_FAILED --> PDF_GENERATING : Explicit retry\nor idempotent resubmission
+}
+
+DRAFT --> GENERATED : PDF_READY
+GENERATED --> PRINTED : Mark printed
+GENERATED --> WAITING_SIGNATURE : Skip printing
+PRINTED --> WAITING_SIGNATURE : Start signature follow-up
+GENERATED --> SIGNED : Accept signed scan
+PRINTED --> SIGNED : Accept signed scan
+WAITING_SIGNATURE --> SIGNED : Accept signed scan
+SIGNED --> SIGNED : Append another signed scan
+SIGNED --> ARCHIVED : Archive allowed
+
+DRAFT --> CANCELLED : Cancel with reason
+GENERATED --> CANCELLED : Cancel with reason
+PRINTED --> CANCELLED : Cancel with reason
+WAITING_SIGNATURE --> CANCELLED : Cancel with reason
+SIGNED --> CANCELLED : Cancel with reason
+
+ARCHIVED --> [*]
+CANCELLED --> [*]
+
+note right of WAITING_SIGNATURE
+  A due date is set.
+  Reminders are recorded manually;
+  no email or SMS is dispatched.
+end note
+
+note right of SIGNED
+  For an offboarding document,
+  each required exception approval
+  must be recorded before archival.
+end note
+
+note bottom of DRAFT
+  PDF generation state is tracked separately
+  from the business document status.
+  A failed PDF leaves the document in DRAFT.
+end note
+@enduml

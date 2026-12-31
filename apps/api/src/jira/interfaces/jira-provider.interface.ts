@@ -27,6 +27,7 @@ export interface JiraAsset {
   assetName: string; // ex: "Dell Latitude 5530"
   brand?: string;
   model: string;
+  assetTag?: string;
   serialNumber: string;
   status?: string; // statut Jira de l'asset (ex: En service, En stock...)
   /** jiraAccountId de l'utilisateur actuellement affecté, si applicable. */

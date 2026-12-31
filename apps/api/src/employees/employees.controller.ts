@@ -1,5 +1,6 @@
 import { Controller, Get, NotFoundException, Param, Query, UseGuards } from '@nestjs/common';
 import { JiraService } from '../jira/jira.service';
+import { EmployeeDirectoryService } from './employee-directory.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -9,51 +10,64 @@ import { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interfa
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
- * Toutes les données employés/équipements exposées ici proviennent de Jira
- * (via JiraService, en lecture seule) ou des documents déjà créés dans
- * l'application. Aucune écriture n'est jamais envoyée vers Jira.
+ * Les employés viennent du provider d'annuaire (Entra/mock) ; les équipements
+ * viennent du provider Jira Assets (lecture seule). Aucun appel d'écriture
+ * n'est envoyé vers Jira.
  */
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('employees')
 export class EmployeesController {
   constructor(
     private readonly jiraService: JiraService,
+    private readonly employeeDirectory: EmployeeDirectoryService,
     private readonly prisma: PrismaService,
   ) {}
 
   @Roles(UserRole.ADMIN, UserRole.IT_MANAGER, UserRole.IT_AGENT, UserRole.VIEWER)
   @Get()
   async search(@Query('q') query = '', @CurrentUser() user: AuthenticatedUser) {
-    return this.jiraService.searchEmployees(query, user.userId);
+    return this.employeeDirectory.search(query, user.userId);
   }
 
   @Roles(UserRole.ADMIN, UserRole.IT_MANAGER, UserRole.IT_AGENT, UserRole.VIEWER)
-  @Get(':jiraAccountId')
+  @Get('assets/search')
+  searchAssets(@Query('q') query = '', @CurrentUser() user: AuthenticatedUser) {
+    return this.jiraService.searchAssets(query, user.userId);
+  }
+
+  @Roles(UserRole.ADMIN, UserRole.IT_MANAGER, UserRole.IT_AGENT, UserRole.VIEWER)
+  @Get(':externalId')
   async getOne(
-    @Param('jiraAccountId') jiraAccountId: string,
-    @CurrentUser() user: AuthenticatedUser,
+    @Param('externalId') externalId: string,
   ) {
-    const employee = await this.jiraService.getEmployee(jiraAccountId, user.userId);
+    const employee = await this.employeeDirectory.getById(externalId);
     if (!employee) {
-      throw new NotFoundException('Employé introuvable dans Jira.');
+      throw new NotFoundException('Employé introuvable dans l’annuaire de référence.');
     }
     return employee;
   }
 
   @Roles(UserRole.ADMIN, UserRole.IT_MANAGER, UserRole.IT_AGENT, UserRole.VIEWER)
-  @Get(':jiraAccountId/assets')
+  @Get(':externalId/assets')
   async getAssets(
-    @Param('jiraAccountId') jiraAccountId: string,
+    @Param('externalId') externalId: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.jiraService.getAssetsByEmployee(jiraAccountId, user.userId);
+    const employee = await this.employeeDirectory.getById(externalId);
+    if (!employee) throw new NotFoundException('Employé introuvable dans l’annuaire de référence.');
+    const jiraMatches = await this.jiraService.searchEmployees(employee.email, user.userId);
+    const jiraEmployee = jiraMatches.find(
+      (match) => match.email.toLocaleLowerCase() === employee.email.toLocaleLowerCase(),
+    );
+    if (!jiraEmployee) return [];
+    return this.jiraService.getAssetsByEmployee(jiraEmployee.jiraAccountId, user.userId);
   }
 
   @Roles(UserRole.ADMIN, UserRole.IT_MANAGER, UserRole.IT_AGENT, UserRole.VIEWER)
-  @Get(':jiraAccountId/documents')
-  async getDocuments(@Param('jiraAccountId') jiraAccountId: string) {
+  @Get(':externalId/documents')
+  async getDocuments(@Param('externalId') externalId: string) {
     return this.prisma.document.findMany({
-      where: { employeeExternalId: jiraAccountId },
+      where: { employeeExternalId: externalId },
       orderBy: { operationDate: 'desc' },
       include: { items: true },
     });

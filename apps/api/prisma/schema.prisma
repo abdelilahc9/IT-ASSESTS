@@ -44,6 +44,13 @@ enum DocumentStatus {
   CANCELLED
 }
 
+enum PdfGenerationStatus {
+  PENDING
+  GENERATING
+  FAILED
+  READY
+}
+
 enum ReturnCondition {
   BON_ETAT
   EN_PANNE
@@ -54,6 +61,11 @@ enum ReturnCondition {
   // proposer "MANQUANT" dans les nouveaux formulaires (utiliser PERDU).
   MANQUANT
   AUTRE
+}
+
+enum ReturnDisposition {
+  RETURNED
+  NOT_RETURNED
 }
 
 enum ReplacementReason {
@@ -80,6 +92,7 @@ enum AuditAction {
   CANCEL_DOCUMENT
   JIRA_SYNC_ERROR
   JIRA_SEARCH
+  EMPLOYEE_DIRECTORY_SEARCH
   CONFIGURATION_CHANGE
   ACCESS_DENIED
   MOBILE_UPLOAD_LINK_CREATED
@@ -131,6 +144,8 @@ model User {
   settingsUpdated        ApplicationSetting[]     @relation("SettingUpdatedBy")
   documentFilesUploaded  DocumentFile[]           @relation("DocumentFileUploadedBy")
   mobileUploadTokensCreated MobileUploadToken[]   @relation("MobileUploadTokenCreatedBy")
+  offboardingApprovals     DocumentItem[]          @relation("OffboardingExceptionApprovedBy")
+  documentReminders         DocumentReminder[]     @relation("DocumentReminderCreatedBy")
 
   @@map("users")
 }
@@ -202,6 +217,9 @@ model Document {
   qrToken String @unique @default(uuid())
 
   originalPdfPath String?
+  pdfGenerationStatus PdfGenerationStatus @default(PENDING)
+  pdfGenerationError  String?
+  signatureDueAt      DateTime?
 
   signedAt    DateTime?
   archivedAt  DateTime?
@@ -216,6 +234,7 @@ model Document {
   files          DocumentFile[]
   statusHistory  DocumentStatusHistory[]
   mobileUploadTokens MobileUploadToken[]
+  reminders       DocumentReminder[]
 
   @@map("documents")
   @@index([type])
@@ -256,6 +275,12 @@ model DocumentItem {
 
   // Uniquement pour DECHARGE
   returnCondition ReturnCondition?
+  returnDisposition ReturnDisposition?
+  exceptionReason String?
+  exceptionApprovedAt DateTime?
+  exceptionApprovedById String?
+  exceptionApprovalNote String?
+  exceptionApprovedBy User? @relation("OffboardingExceptionApprovedBy", fields: [exceptionApprovedById], references: [id])
 
   createdAt DateTime @default(now())
 
@@ -284,6 +309,9 @@ model SignedFile {
   uploadedById String
   uploadedBy   User   @relation("SignedFileUploadedBy", fields: [uploadedById], references: [id])
   uploadedAt   DateTime @default(now())
+  signerName   String?
+  signerRole   String?
+  signatureDate DateTime?
 
   @@map("signed_files")
   @@index([documentId])
@@ -387,10 +415,26 @@ model DocumentFile {
   uploadedById String?
   uploadedBy   User?    @relation("DocumentFileUploadedBy", fields: [uploadedById], references: [id])
   createdAt    DateTime @default(now())
+  signerName   String?
+  signerRole   String?
+  signatureDate DateTime?
 
   @@map("document_files")
   @@index([documentId])
   @@index([type])
+}
+
+model DocumentReminder {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+  createdById String
+  createdBy User @relation("DocumentReminderCreatedBy", fields: [createdById], references: [id])
+  note       String
+  createdAt  DateTime @default(now())
+
+  @@map("document_reminders")
+  @@index([documentId, createdAt])
 }
 
 // ---------------------------------------------------------------------------

@@ -13,10 +13,21 @@ import {
 import { MATERIAL_TYPES, REPLACEMENT_REASONS } from '@/lib/material-types';
 
 interface MaterialSide {
+  jiraAssetId?: string;
   materialType: string;
   brand: string;
   model: string;
   assetTag: string;
+  serialNumber: string;
+}
+
+interface JiraAssetOption {
+  jiraAssetId: string;
+  assetType: string;
+  assetName: string;
+  brand?: string;
+  model: string;
+  assetTag?: string;
   serialNumber: string;
 }
 
@@ -57,12 +68,77 @@ function SideFields({
   value: MaterialSide;
   onChange: (value: MaterialSide) => void;
 }) {
+  const [query, setQuery] = useState('');
+  const [assets, setAssets] = useState<JiraAssetOption[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
   function set<K extends keyof MaterialSide>(key: K, fieldValue: string) {
-    onChange({ ...value, [key]: fieldValue });
+    onChange({ ...value, [key]: fieldValue, jiraAssetId: undefined });
+  }
+
+  async function searchAssets(e: React.FormEvent) {
+    e.preventDefault();
+    setSearchError(null);
+    try {
+      setAssets(
+        await apiFetch<JiraAssetOption[]>(
+          `/employees/assets/search?q=${encodeURIComponent(query.trim())}`,
+        ),
+      );
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : 'Recherche Jira Assets impossible.');
+    }
+  }
+
+  function selectAsset(asset: JiraAssetOption) {
+    onChange({
+      jiraAssetId: asset.jiraAssetId,
+      materialType: asset.assetType,
+      brand: asset.brand ?? '',
+      model: asset.model,
+      assetTag: asset.assetTag ?? '',
+      serialNumber: asset.serialNumber,
+    });
+    setAssets([]);
+    setQuery('');
   }
   return (
     <div>
       <div className="mb-2 text-xs font-semibold uppercase text-slate-500">{label}</div>
+      <form onSubmit={searchAssets} className="mb-2 flex gap-2">
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Rechercher dans Jira Assets"
+          className="w-full rounded-md border border-slate-300 px-2 py-1.5 text-xs"
+        />
+        <button
+          type="submit"
+          disabled={query.trim().length < 2}
+          className="rounded-md border border-slate-300 px-2 py-1.5 text-xs disabled:opacity-50"
+        >
+          Rechercher
+        </button>
+      </form>
+      {searchError && <p className="mb-2 text-xs text-red-600">{searchError}</p>}
+      {assets.length > 0 && (
+        <ul className="mb-2 divide-y divide-slate-200 rounded border border-slate-200">
+          {assets.map((asset) => (
+            <li key={asset.jiraAssetId}>
+              <button
+                type="button"
+                onClick={() => selectAsset(asset)}
+                className="w-full px-2 py-1.5 text-left text-xs hover:bg-slate-50"
+              >
+                {asset.assetName} · SN {asset.serialNumber}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {value.jiraAssetId && (
+        <p className="mb-2 text-xs text-emerald-700">Référence Jira : {value.jiraAssetId}</p>
+      )}
       <div className="grid grid-cols-2 gap-2">
         <select
           value={value.materialType}
@@ -147,6 +223,7 @@ export default function RemplacementWizardPage() {
           comments: comments || undefined,
           items: validPairs.map((pair) => ({
             previous: {
+              jiraAssetId: pair.previous.jiraAssetId,
               materialType: pair.previous.materialType,
               brand: pair.previous.brand || undefined,
               model: pair.previous.model || undefined,
@@ -154,6 +231,7 @@ export default function RemplacementWizardPage() {
               serialNumber: pair.previous.serialNumber,
             },
             replacement: {
+              jiraAssetId: pair.replacement.jiraAssetId,
               materialType: pair.replacement.materialType,
               brand: pair.replacement.brand || undefined,
               model: pair.replacement.model || undefined,

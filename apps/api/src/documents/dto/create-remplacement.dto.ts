@@ -13,6 +13,10 @@ import { ReplacementReason } from '@prisma/client';
 import { EmployeeSnapshotDto } from './employee-snapshot.dto';
 
 export class ReplacementMaterialDto {
+  @IsOptional()
+  @IsString()
+  jiraAssetId?: string;
+
   @IsString()
   @MinLength(1, { message: 'Le type de matériel est obligatoire.' })
   materialType: string;
